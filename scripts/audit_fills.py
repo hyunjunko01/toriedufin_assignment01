@@ -14,15 +14,20 @@ from typing import Optional, Sequence
 if __package__:
     from .price_rule import check_price
     from .quantity_rule import check_quantity
-    from .upbit_candles import MarketCandles, fetch_candles
+    from .upbit_candles import AUDIT_END, AUDIT_START, Candle, MarketCandles, fetch_candles
 else:
     from price_rule import check_price
     from quantity_rule import check_quantity
-    from upbit_candles import MarketCandles, fetch_candles
+    from upbit_candles import AUDIT_END, AUDIT_START, Candle, MarketCandles, fetch_candles
 
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 _INPUT_FIELDS = ("fill_id", "executed_at", "market", "price", "quantity")
+_WINDOW_CHOICES = (11, 21, 31, 61)
+_DEFAULT_PRICE_WINDOW = 11
+_DEFAULT_QUANTITY_WINDOW = 11
+# AUDIT_START and AUDIT_END already include five seconds beyond each day boundary.
+_EXTRA_REPLAY_PADDING = timedelta(seconds=_WINDOW_CHOICES[-1] // 2 - 5)
 _FLAGGED = "Flagged"
 _PASSED = "No rule triggered"
 _REVIEW = "Review"
@@ -73,30 +78,62 @@ def _read_fills(path: Path) -> list[Fill]:
     return fills
 
 
-def classify_fill(fill: Fill, market_candles: Optional[MarketCandles]) -> tuple[str, list[str]]:
-    """Classify a floored fill using its market's candle coverage and trades."""
-    if market_candles is None:
-        return _UNASSESSED, []
-    window = market_candles.window(fill.second - timedelta(seconds=5), fill.second + timedelta(seconds=6))
-    if window is None:
-        return _UNASSESSED, []
-    if not window:
-        return _REVIEW, []
+def _validate_window(window_seconds: int, rule_name: str) -> None:
+    if window_seconds not in _WINDOW_CHOICES:
+        raise ValueError(f"{rule_name} window must be one of {_WINDOW_CHOICES} seconds")
 
-    low = min(candle.low for candle in window)
-    high = max(candle.high for candle in window)
+
+def _window_bounds(second: datetime, window_seconds: int) -> tuple[datetime, datetime]:
+    radius = window_seconds // 2
+    return second - timedelta(seconds=radius), second + timedelta(seconds=radius + 1)
+
+
+def _total_volume(window: tuple[Candle, ...]) -> Decimal:
     volumes = [candle.volume for candle in window]
     with localcontext() as context:
         # Keep room for every decimal place and any carry from summing the candles.
         highest_place = max(volume.adjusted() for volume in volumes)
         lowest_place = min(volume.as_tuple().exponent for volume in volumes)
         context.prec = highest_place - lowest_place + 1 + len(str(len(volumes)))
-        volume = sum(volumes, Decimal(0))
+        return sum(volumes, Decimal(0))
 
-    price_reason = check_price(fill.price, low, high)
-    quantity_reason = check_quantity(fill.quantity, volume)
+
+def classify_fill(
+    fill: Fill,
+    market_candles: Optional[MarketCandles],
+    *,
+    price_window_seconds: int = _DEFAULT_PRICE_WINDOW,
+    quantity_window_seconds: int = _DEFAULT_QUANTITY_WINDOW,
+) -> tuple[str, list[str]]:
+    """Classify a fill using each rule's primary candle window."""
+    _validate_window(price_window_seconds, "Price")
+    _validate_window(quantity_window_seconds, "Quantity")
+    if market_candles is None:
+        return _UNASSESSED, []
+
+    price_window = market_candles.window(*_window_bounds(fill.second, price_window_seconds))
+    quantity_window = price_window
+    if quantity_window_seconds != price_window_seconds:
+        quantity_window = market_candles.window(*_window_bounds(fill.second, quantity_window_seconds))
+
+    price_reason = None
+    if price_window:
+        low = min(candle.low for candle in price_window)
+        high = max(candle.high for candle in price_window)
+        price_reason = check_price(fill.price, low, high)
+
+    quantity_reason = None
+    if quantity_window:
+        quantity_reason = check_quantity(fill.quantity, _total_volume(quantity_window))
+
     reasons = [reason for reason in (price_reason, quantity_reason) if reason is not None]
-    return (_FLAGGED if reasons else _PASSED), reasons
+    if reasons:
+        return _FLAGGED, reasons
+    if price_window is None or quantity_window is None:
+        return _UNASSESSED, []
+    if not price_window or not quantity_window:
+        return _REVIEW, []
+    return _PASSED, []
 
 
 def _write_flags(path: Path, flagged: list[tuple[str, str]]) -> None:
@@ -114,14 +151,26 @@ def _write_flags(path: Path, flagged: list[tuple[str, str]]) -> None:
             temporary_path.unlink(missing_ok=True)
 
 
-def audit_fills(input_path: Path, output_path: Path) -> dict[str, int]:
+def audit_fills(
+    input_path: Path,
+    output_path: Path,
+    *,
+    price_window_seconds: int = _DEFAULT_PRICE_WINDOW,
+    quantity_window_seconds: int = _DEFAULT_QUANTITY_WINDOW,
+) -> dict[str, int]:
     """Write flagged rows in input order and return the four outcome counts."""
     if input_path.resolve() == output_path.resolve():
         raise ValueError("The input and output paths must differ")
+    _validate_window(price_window_seconds, "Price")
+    _validate_window(quantity_window_seconds, "Quantity")
 
     fills = _read_fills(input_path)
     markets = dict.fromkeys(fill.market for fill in fills)
-    candles_by_market = fetch_candles(markets) if markets else {}
+    candles_by_market = {}
+    if markets:
+        candles_by_market = fetch_candles(
+            markets, AUDIT_START - _EXTRA_REPLAY_PADDING, AUDIT_END + _EXTRA_REPLAY_PADDING
+        )
     for market, candles in candles_by_market.items():
         if candles.issue:
             print(f"{market} — {candles.issue}", file=sys.stderr)
@@ -129,7 +178,12 @@ def audit_fills(input_path: Path, output_path: Path) -> dict[str, int]:
     counts = dict.fromkeys((_FLAGGED, _PASSED, _REVIEW, _UNASSESSED), 0)
     flagged = []
     for fill in fills:
-        outcome, reasons = classify_fill(fill, candles_by_market.get(fill.market))
+        outcome, reasons = classify_fill(
+            fill,
+            candles_by_market.get(fill.market),
+            price_window_seconds=price_window_seconds,
+            quantity_window_seconds=quantity_window_seconds,
+        )
         counts[outcome] += 1
         if reasons:
             flagged.append((fill.fill_id, "|".join(reasons)))
@@ -146,9 +200,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, default=_PROJECT_ROOT / "data" / "fills.csv", help="input fills CSV")
     parser.add_argument("--output", type=Path, default=_PROJECT_ROOT / "flagged.csv", help="output flags CSV")
+    parser.add_argument(
+        "--price-window-seconds",
+        type=int,
+        choices=_WINDOW_CHOICES,
+        default=_DEFAULT_PRICE_WINDOW,
+        help="primary price window in seconds (defaults to %(default)s)",
+    )
+    parser.add_argument(
+        "--quantity-window-seconds",
+        type=int,
+        choices=_WINDOW_CHOICES,
+        default=_DEFAULT_QUANTITY_WINDOW,
+        help="primary quantity window in seconds (defaults to %(default)s)",
+    )
     args = parser.parse_args(argv)
     try:
-        counts = audit_fills(args.input, args.output)
+        counts = audit_fills(
+            args.input,
+            args.output,
+            price_window_seconds=args.price_window_seconds,
+            quantity_window_seconds=args.quantity_window_seconds,
+        )
     except (OSError, ValueError, RuntimeError, csv.Error) as error:
         parser.exit(1, f"{error}\n")
 
