@@ -4,6 +4,8 @@ import argparse
 import csv
 import re
 import sys
+from bisect import bisect_left
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, localcontext
@@ -13,16 +15,16 @@ from typing import Optional, Sequence
 
 if __package__:
     from .price_rule import check_price
-    from .quantity_rule import check_quantity
-    from .upbit_candles import AUDIT_END, AUDIT_START, Candle, MarketCandles, fetch_candles
+    from .quantity_rule import check_cumulative_quantity, check_quantity
+    from .upbit_candles import AUDIT_END, AUDIT_START, MarketCandles, fetch_candles
 else:
     from price_rule import check_price
-    from quantity_rule import check_quantity
-    from upbit_candles import AUDIT_END, AUDIT_START, Candle, MarketCandles, fetch_candles
+    from quantity_rule import check_cumulative_quantity, check_quantity
+    from upbit_candles import AUDIT_END, AUDIT_START, MarketCandles, fetch_candles
 
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
-_INPUT_FIELDS = ("fill_id", "executed_at", "market", "price", "quantity")
+_INPUT_FIELDS = ("fill_id", "executed_at", "user_id", "market", "side", "price", "quantity")
 _WINDOW_CHOICES = (11, 21, 31, 61)
 _DEFAULT_PRICE_WINDOW = 11
 _DEFAULT_QUANTITY_WINDOW = 11
@@ -41,6 +43,24 @@ class Fill:
     market: str
     price: Decimal
     quantity: Decimal
+    user_id: str
+    side: str
+
+    @property
+    def group_key(self) -> tuple[str, str, str]:
+        return self.user_id, self.market, self.side
+
+
+@dataclass(frozen=True)
+class FillGroup:
+    seconds: tuple[datetime, ...]
+    quantities: tuple[Decimal, ...]
+
+    def quantities_between(self, start: datetime, end: datetime) -> tuple[Decimal, ...]:
+        """Get quantities for every fill in the half-open interval [start, end)."""
+        first = bisect_left(self.seconds, start)
+        stop = bisect_left(self.seconds, end, lo=first)
+        return self.quantities[first:stop]
 
 
 def _fill_second(value: str) -> datetime:
@@ -74,8 +94,20 @@ def _read_fills(path: Path) -> list[Fill]:
                     raise ValueError("price and quantity must be finite")
             except (ValueError, InvalidOperation) as error:
                 raise ValueError(f"{path}, line {reader.line_num}: {error}") from error
-            fills.append(Fill(row["fill_id"], second, row["market"], price, quantity))
+            fills.append(Fill(row["fill_id"], second, row["market"], price, quantity, row["user_id"], row["side"]))
     return fills
+
+
+def _index_fill_groups(fills: list[Fill]) -> dict[tuple[str, str, str], FillGroup]:
+    groups = defaultdict(list)
+    for fill in fills:
+        groups[fill.group_key].append(fill)
+
+    index = {}
+    for key, group in groups.items():
+        group.sort(key=lambda fill: fill.second)
+        index[key] = FillGroup(tuple(fill.second for fill in group), tuple(fill.quantity for fill in group))
+    return index
 
 
 def _validate_window(window_seconds: int, rule_name: str) -> None:
@@ -88,33 +120,36 @@ def _window_bounds(second: datetime, window_seconds: int) -> tuple[datetime, dat
     return second - timedelta(seconds=radius), second + timedelta(seconds=radius + 1)
 
 
-def _total_volume(window: tuple[Candle, ...]) -> Decimal:
-    volumes = [candle.volume for candle in window]
+def _sum_quantities(quantities: Sequence[Decimal]) -> Decimal:
+    if not quantities:
+        return Decimal(0)
     with localcontext() as context:
-        # Keep room for every decimal place and any carry from summing the candles.
-        highest_place = max(volume.adjusted() for volume in volumes)
-        lowest_place = min(volume.as_tuple().exponent for volume in volumes)
-        context.prec = highest_place - lowest_place + 1 + len(str(len(volumes)))
-        return sum(volumes, Decimal(0))
+        # Keep room for every decimal place and any carry from summing the quantities.
+        highest_place = max(quantity.adjusted() for quantity in quantities)
+        lowest_place = min(quantity.as_tuple().exponent for quantity in quantities)
+        context.prec = highest_place - lowest_place + 1 + len(str(len(quantities)))
+        return sum(quantities, Decimal(0))
 
 
 def classify_fill(
     fill: Fill,
     market_candles: Optional[MarketCandles],
     *,
+    fill_group: Optional[FillGroup] = None,
     price_window_seconds: int = _DEFAULT_PRICE_WINDOW,
     quantity_window_seconds: int = _DEFAULT_QUANTITY_WINDOW,
 ) -> tuple[str, list[str]]:
-    """Classify a fill using each rule's primary candle window."""
+    """Classify a fill using the primary windows and its group, when supplied."""
     _validate_window(price_window_seconds, "Price")
     _validate_window(quantity_window_seconds, "Quantity")
     if market_candles is None:
         return _UNASSESSED, []
 
-    price_window = market_candles.window(*_window_bounds(fill.second, price_window_seconds))
-    quantity_window = price_window
-    if quantity_window_seconds != price_window_seconds:
-        quantity_window = market_candles.window(*_window_bounds(fill.second, quantity_window_seconds))
+    quantity_bounds = _window_bounds(fill.second, quantity_window_seconds)
+    quantity_window = market_candles.window(*quantity_bounds)
+    price_window = quantity_window
+    if price_window_seconds != quantity_window_seconds:
+        price_window = market_candles.window(*_window_bounds(fill.second, price_window_seconds))
 
     price_reason = None
     if price_window:
@@ -123,10 +158,15 @@ def classify_fill(
         price_reason = check_price(fill.price, low, high)
 
     quantity_reason = None
+    cumulative_reason = None
     if quantity_window:
-        quantity_reason = check_quantity(fill.quantity, _total_volume(quantity_window))
+        traded_volume = _sum_quantities([candle.volume for candle in quantity_window])
+        quantity_reason = check_quantity(fill.quantity, traded_volume)
+        if fill_group is not None:
+            quantities = fill_group.quantities_between(*quantity_bounds)
+            cumulative_reason = check_cumulative_quantity(_sum_quantities(quantities), traded_volume, len(quantities))
 
-    reasons = [reason for reason in (price_reason, quantity_reason) if reason is not None]
+    reasons = [reason for reason in (price_reason, quantity_reason, cumulative_reason) if reason is not None]
     if reasons:
         return _FLAGGED, reasons
     if price_window is None or quantity_window is None:
@@ -165,6 +205,7 @@ def audit_fills(
     _validate_window(quantity_window_seconds, "Quantity")
 
     fills = _read_fills(input_path)
+    fill_groups = _index_fill_groups(fills)
     markets = dict.fromkeys(fill.market for fill in fills)
     candles_by_market = {}
     if markets:
@@ -181,6 +222,7 @@ def audit_fills(
         outcome, reasons = classify_fill(
             fill,
             candles_by_market.get(fill.market),
+            fill_group=fill_groups[fill.group_key],
             price_window_seconds=price_window_seconds,
             quantity_window_seconds=quantity_window_seconds,
         )
