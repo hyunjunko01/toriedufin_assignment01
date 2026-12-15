@@ -16,11 +16,11 @@ from typing import Optional, Sequence
 if __package__:
     from .price_rule import check_price
     from .quantity_rule import check_cumulative_quantity, check_quantity
-    from .upbit_candles import AUDIT_END, AUDIT_START, MarketCandles, fetch_candles
+    from .upbit_candles import AUDIT_END, AUDIT_START, Candle, MarketCandles, fetch_candles
 else:
     from price_rule import check_price
     from quantity_rule import check_cumulative_quantity, check_quantity
-    from upbit_candles import AUDIT_END, AUDIT_START, MarketCandles, fetch_candles
+    from upbit_candles import AUDIT_END, AUDIT_START, Candle, MarketCandles, fetch_candles
 
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -28,6 +28,8 @@ _INPUT_FIELDS = ("fill_id", "executed_at", "user_id", "market", "side", "price",
 _WINDOW_CHOICES = (11, 21, 31, 61)
 _DEFAULT_PRICE_WINDOW = 11
 _DEFAULT_QUANTITY_WINDOW = 11
+_FALLBACK_WINDOWS = (31, 61)
+_FALLBACK_REASON_PREFIX = "FALLBACK_"
 # AUDIT_START and AUDIT_END already include five seconds beyond each day boundary.
 _EXTRA_REPLAY_PADDING = timedelta(seconds=_WINDOW_CHOICES[-1] // 2 - 5)
 _FLAGGED = "Flagged"
@@ -120,6 +122,29 @@ def _window_bounds(second: datetime, window_seconds: int) -> tuple[datetime, dat
     return second - timedelta(seconds=radius), second + timedelta(seconds=radius + 1)
 
 
+def _resolve_window(
+    market_candles: MarketCandles, second: datetime, primary_seconds: int
+) -> tuple[tuple[datetime, datetime], Optional[tuple[Candle, ...]]]:
+    """Widen a verified empty window until it has trades or coverage runs out."""
+    bounds = _window_bounds(second, primary_seconds)
+    window = market_candles.window(*bounds)
+    for fallback_seconds in _FALLBACK_WINDOWS:
+        # Wider windows contain the same seconds if coverage is already incomplete.
+        if window is None or window:
+            break
+        if fallback_seconds > primary_seconds:
+            bounds = _window_bounds(second, fallback_seconds)
+            window = market_candles.window(*bounds)
+    return bounds, window
+
+
+def _format_reason(reason: str, bounds: tuple[datetime, datetime], primary_seconds: int) -> str:
+    window_seconds = (bounds[1] - bounds[0]) // timedelta(seconds=1)
+    if window_seconds > primary_seconds:
+        return f"{_FALLBACK_REASON_PREFIX}{window_seconds}S:{reason}"
+    return reason
+
+
 def _sum_quantities(quantities: Sequence[Decimal]) -> Decimal:
     if not quantities:
         return Decimal(0)
@@ -139,17 +164,17 @@ def classify_fill(
     price_window_seconds: int = _DEFAULT_PRICE_WINDOW,
     quantity_window_seconds: int = _DEFAULT_QUANTITY_WINDOW,
 ) -> tuple[str, list[str]]:
-    """Classify a fill using the primary windows and its group, when supplied."""
+    """Classify a fill using the resolved rule windows and its group, when supplied."""
     _validate_window(price_window_seconds, "Price")
     _validate_window(quantity_window_seconds, "Quantity")
     if market_candles is None:
         return _UNASSESSED, []
 
-    quantity_bounds = _window_bounds(fill.second, quantity_window_seconds)
-    quantity_window = market_candles.window(*quantity_bounds)
+    quantity_bounds, quantity_window = _resolve_window(market_candles, fill.second, quantity_window_seconds)
+    price_bounds = quantity_bounds
     price_window = quantity_window
     if price_window_seconds != quantity_window_seconds:
-        price_window = market_candles.window(*_window_bounds(fill.second, price_window_seconds))
+        price_bounds, price_window = _resolve_window(market_candles, fill.second, price_window_seconds)
 
     price_reason = None
     if price_window:
@@ -166,7 +191,15 @@ def classify_fill(
             quantities = fill_group.quantities_between(*quantity_bounds)
             cumulative_reason = check_cumulative_quantity(_sum_quantities(quantities), traded_volume, len(quantities))
 
-    reasons = [reason for reason in (price_reason, quantity_reason, cumulative_reason) if reason is not None]
+    reasons = [
+        _format_reason(reason, bounds, primary_seconds)
+        for reason, bounds, primary_seconds in (
+            (price_reason, price_bounds, price_window_seconds),
+            (quantity_reason, quantity_bounds, quantity_window_seconds),
+            (cumulative_reason, quantity_bounds, quantity_window_seconds),
+        )
+        if reason is not None
+    ]
     if reasons:
         return _FLAGGED, reasons
     if price_window is None or quantity_window is None:
@@ -191,14 +224,14 @@ def _write_flags(path: Path, flagged: list[tuple[str, str]]) -> None:
             temporary_path.unlink(missing_ok=True)
 
 
-def audit_fills(
+def _run_audit(
     input_path: Path,
     output_path: Path,
     *,
-    price_window_seconds: int = _DEFAULT_PRICE_WINDOW,
-    quantity_window_seconds: int = _DEFAULT_QUANTITY_WINDOW,
-) -> dict[str, int]:
-    """Write flagged rows in input order and return the four outcome counts."""
+    price_window_seconds: int,
+    quantity_window_seconds: int,
+) -> tuple[dict[str, int], dict[str, int]]:
+    """Write flags and return the outcome counts and flag breakdown."""
     if input_path.resolve() == output_path.resolve():
         raise ValueError("The input and output paths must differ")
     _validate_window(price_window_seconds, "Price")
@@ -217,6 +250,9 @@ def audit_fills(
             print(f"{market} — {candles.issue}", file=sys.stderr)
 
     counts = dict.fromkeys((_FLAGGED, _PASSED, _REVIEW, _UNASSESSED), 0)
+    primary_flagged = 0
+    fallback_flagged = 0
+    flagged_by_both = 0
     flagged = []
     for fill in fills:
         outcome, reasons = classify_fill(
@@ -228,6 +264,12 @@ def audit_fills(
         )
         counts[outcome] += 1
         if reasons:
+            fallback_reasons = sum(reason.startswith(_FALLBACK_REASON_PREFIX) for reason in reasons)
+            has_primary_reason = fallback_reasons < len(reasons)
+            has_fallback_reason = fallback_reasons > 0
+            primary_flagged += has_primary_reason
+            fallback_flagged += has_fallback_reason
+            flagged_by_both += has_primary_reason and has_fallback_reason
             flagged.append((fill.fill_id, "|".join(reasons)))
 
     if sum(counts.values()) != len(fills) or counts[_FLAGGED] != len(flagged):
@@ -235,6 +277,27 @@ def audit_fills(
     if fills and counts[_UNASSESSED] == len(fills):
         raise RuntimeError(f"Audit failed because all {len(fills):,} fills are Unassessed")
     _write_flags(output_path, flagged)
+    return counts, {
+        "Primary flagged": primary_flagged,
+        "Fallback flagged": fallback_flagged,
+        "Flagged by both": flagged_by_both,
+    }
+
+
+def audit_fills(
+    input_path: Path,
+    output_path: Path,
+    *,
+    price_window_seconds: int = _DEFAULT_PRICE_WINDOW,
+    quantity_window_seconds: int = _DEFAULT_QUANTITY_WINDOW,
+) -> dict[str, int]:
+    """Write flagged rows in input order and return the four outcome counts."""
+    counts, _ = _run_audit(
+        input_path,
+        output_path,
+        price_window_seconds=price_window_seconds,
+        quantity_window_seconds=quantity_window_seconds,
+    )
     return counts
 
 
@@ -258,7 +321,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     args = parser.parse_args(argv)
     try:
-        counts = audit_fills(
+        counts, flag_breakdown = _run_audit(
             args.input,
             args.output,
             price_window_seconds=args.price_window_seconds,
@@ -270,6 +333,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     for outcome, count in counts.items():
         print(f"{outcome:<18} {count:>6,}")
     print(f"{'Total':<18} {sum(counts.values()):>6,}")
+    print()
+    for label, count in flag_breakdown.items():
+        print(f"{label:<18} {count:>6,}")
     print(f"Wrote {args.output}")
     return 0
 
