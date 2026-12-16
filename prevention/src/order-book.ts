@@ -19,6 +19,12 @@ export interface MemberOrder extends LimitOrder {
 }
 
 type MemberScope = Pick<MemberOrder, 'memberId' | 'market' | 'side'>;
+
+export interface ConfirmedFills {
+  scope: MemberScope;
+  fills: readonly Fill[];
+}
+
 type HoldReason = 'no_quote' | 'quote_outside_validity_window' | 'quote_timestamp_conflict'
   | 'limit_price_not_met' | 'no_available_quantity' | 'member_limit_exhausted';
 
@@ -34,6 +40,8 @@ type ParsedLevels = Map<string, LevelAmounts>;
 interface TrackedLevel extends LevelAmounts {
   memberLimits: Map<string, Big>;
 }
+
+type StagedLimits = Map<TrackedLevel, Map<string, Big>>;
 
 interface BookSide {
   visible: Map<string, TrackedLevel>;
@@ -93,8 +101,17 @@ function oppositeLevels(book: MarketBook, side: LimitOrder['side']): BookSide['v
   return side === 'BUY' ? book.asks.visible : book.bids.visible;
 }
 
-function memberLimit(level: TrackedLevel, memberId: string): Big {
-  return level.memberLimits.get(memberId) ?? level.quantity;
+function memberLimit(level: TrackedLevel, memberId: string, staged?: StagedLimits): Big {
+  return staged?.get(level)?.get(memberId) ?? level.memberLimits.get(memberId) ?? level.quantity;
+}
+
+function stageLimit(staged: StagedLimits, level: TrackedLevel, memberId: string, limit: Big): void {
+  let limits = staged.get(level);
+  if (!limits) {
+    limits = new Map();
+    staged.set(level, limits);
+  }
+  limits.set(memberId, limit);
 }
 
 export class OrderBookEvaluator {
@@ -139,6 +156,16 @@ export class OrderBookEvaluator {
 
   /** Proposes fills against the current book and member limit without spending it. */
   evaluate(order: MemberOrder, evaluatedAtMs: number): OrderBookDecision {
+    return this.#evaluate(order, evaluatedAtMs);
+  }
+
+  /** Proposes fills in input order, carrying each proposal's limit usage into the next. */
+  evaluateBatch(orders: readonly MemberOrder[], evaluatedAtMs: number): OrderBookDecision[] {
+    const staged: StagedLimits = new Map();
+    return orders.map((order) => this.#evaluate(order, evaluatedAtMs, staged));
+  }
+
+  #evaluate(order: MemberOrder, evaluatedAtMs: number, staged?: StagedLimits): OrderBookDecision {
     const { remaining, limitPrice } = readOrderAmounts(order);
     const hold = (reason: HoldReason): OrderBookDecision => ({
       fills: [], pendingQuantity: remaining.toFixed(), reason,
@@ -163,12 +190,14 @@ export class OrderBookEvaluator {
         if (reason === 'limit_price_not_met') reason = 'no_available_quantity';
         continue;
       }
-      const quantity = minQuantity(pending, minQuantity(level.quantity, memberLimit(level, order.memberId)));
+      const limit = memberLimit(level, order.memberId, staged);
+      const quantity = minQuantity(pending, minQuantity(level.quantity, limit));
       if (quantity.eq('0')) {
         reason = 'member_limit_exhausted';
         continue;
       }
       fills.push({ price: level.price.toFixed(), quantity: quantity.toFixed() });
+      if (staged) stageLimit(staged, level, order.memberId, limit.minus(quantity));
       pending = pending.minus(quantity);
       if (pending.eq('0')) break;
     }
@@ -178,20 +207,29 @@ export class OrderBookEvaluator {
 
   /** Records confirmed quantities in event order against their book, as a single batch. */
   applyConfirmedFills(scope: MemberScope, fills: readonly Fill[]): void {
-    const book = this.#books.get(scope.market);
-    const levels = book && !book.conflicted ? oppositeLevels(book, scope.side) : undefined;
-    const remainingLimits = new Map<TrackedLevel, Big>();
-    for (const fill of fills) {
-      const { price, quantity } = readQuoteAmounts(fill);
-      const level = levels?.get(price.toFixed());
-      if (!level) throw new RangeError('Confirmed fill price is absent from the current book');
-      const limit = remainingLimits.get(level) ?? memberLimit(level, scope.memberId);
-      if (quantity.eq('0') || quantity.gt(limit)) {
-        throw new RangeError('Confirmed fill quantity must be positive and within the member limit');
+    this.applyConfirmedFillBatch([{ scope, fills }]);
+  }
+
+  /** Validates all orders' fills before making any member-limit deductions. */
+  applyConfirmedFillBatch(batch: readonly ConfirmedFills[]): void {
+    const staged: StagedLimits = new Map();
+    for (const { scope, fills } of batch) {
+      const book = this.#books.get(scope.market);
+      const levels = book && !book.conflicted ? oppositeLevels(book, scope.side) : undefined;
+      for (const fill of fills) {
+        const { price, quantity } = readQuoteAmounts(fill);
+        const level = levels?.get(price.toFixed());
+        if (!level) throw new RangeError('Confirmed fill price is absent from the current book');
+        const limit = memberLimit(level, scope.memberId, staged);
+        if (quantity.eq('0') || quantity.gt(limit)) {
+          throw new RangeError('Confirmed fill quantity must be positive and within the member limit');
+        }
+        stageLimit(staged, level, scope.memberId, limit.minus(quantity));
       }
-      remainingLimits.set(level, limit.minus(quantity));
     }
 
-    for (const [level, limit] of remainingLimits) level.memberLimits.set(scope.memberId, limit);
+    for (const [level, limits] of staged) {
+      for (const [memberId, limit] of limits) level.memberLimits.set(memberId, limit);
+    }
   }
 }
