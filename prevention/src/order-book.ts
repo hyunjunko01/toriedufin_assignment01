@@ -25,7 +25,7 @@ export interface ConfirmedFills {
   fills: readonly Fill[];
 }
 
-type HoldReason = 'no_quote' | 'quote_outside_validity_window' | 'quote_timestamp_conflict'
+type HoldReason = 'no_quote' | 'quote_unavailable' | 'quote_outside_validity_window' | 'quote_timestamp_conflict'
   | 'limit_price_not_met' | 'no_available_quantity' | 'member_limit_exhausted';
 
 export interface OrderBookDecision {
@@ -50,6 +50,7 @@ interface BookSide {
 
 interface MarketBook {
   timestampMs: number;
+  available: boolean;
   conflicted: boolean;
   bids: BookSide;
   asks: BookSide;
@@ -123,6 +124,11 @@ export class OrderBookEvaluator {
     this.#maxQuoteAgeMs = maxQuoteAgeMs;
   }
 
+  /** Requires a newer snapshot for each market while retaining all observed amounts and limits. */
+  suspendQuotes(): void {
+    for (const book of this.#books.values()) book.available = false;
+  }
+
   /** Returns true when a newer, valid snapshot becomes the current book. */
   observeSnapshot(snapshot: OrderBookSnapshot, receivedAtMs: number): boolean {
     if (!isQuoteFresh(snapshot.timestampMs, receivedAtMs, this.#maxQuoteAgeMs)) return false;
@@ -147,6 +153,7 @@ export class OrderBookEvaluator {
 
     this.#books.set(snapshot.market, {
       timestampMs: snapshot.timestampMs,
+      available: true,
       conflicted: false,
       bids: observeSide(previous?.bids, bids),
       asks: observeSide(previous?.asks, asks),
@@ -172,6 +179,7 @@ export class OrderBookEvaluator {
     });
     const book = this.#books.get(order.market);
     if (!book) return hold('no_quote');
+    if (!book.available) return hold('quote_unavailable');
     if (!isQuoteFresh(book.timestampMs, evaluatedAtMs, this.#maxQuoteAgeMs)) {
       return hold('quote_outside_validity_window');
     }
@@ -215,7 +223,7 @@ export class OrderBookEvaluator {
     const staged: StagedLimits = new Map();
     for (const { scope, fills } of batch) {
       const book = this.#books.get(scope.market);
-      const levels = book && !book.conflicted ? oppositeLevels(book, scope.side) : undefined;
+      const levels = book?.available && !book.conflicted ? oppositeLevels(book, scope.side) : undefined;
       for (const fill of fills) {
         const { price, quantity } = readQuoteAmounts(fill);
         const level = levels?.get(price.toFixed());

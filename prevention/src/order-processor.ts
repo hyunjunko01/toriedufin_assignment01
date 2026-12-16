@@ -66,6 +66,10 @@ export class OrderProcessor {
     return { accepted, evaluations };
   }
 
+  suspendQuotes(): void {
+    this.#book.suspendQuotes();
+  }
+
   /** A request confirms the current eligible orders in one market, in receipt order. */
   confirm({ requestId, market }: ConfirmationRequest, confirmedAtMs: number): ConfirmationResult {
     if (!requestId) throw new RangeError('Confirmation request ID is required');
