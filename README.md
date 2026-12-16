@@ -39,3 +39,19 @@
    - 하지 못한 것, 한계
 
 언어·라이브러리는 자유입니다 (Python, TypeScript, JavaScript 등). 실행 방법을 README 에 적어 주세요.
+
+## 실행 방법
+
+프로젝트 루트에서 실행합니다.
+
+```bash
+python3 -B -m scripts.audit_fills --price-window-seconds 11 --quantity-window-seconds 31 --output result/flagged.csv
+```
+
+체결 방지 규칙은 고정 호가 테스트로 검증하고, 공개 호가 연결은 두 마켓에서 모의 체결 가능 수량을 출력하는 스크립트로 확인합니다.
+
+```bash
+npm --prefix prevention ci
+npm --prefix prevention test
+npm --prefix prevention run check:upbit
+```
